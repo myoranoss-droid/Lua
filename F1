@@ -1,0 +1,268 @@
+-- LocalScript: Draggable Invisible/Ghost Rig Controller for Mobile
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local isInvisible = false
+local ghostRig: Model? = nil
+local ghostRoot: BasePart? = nil
+local ghostHumanoid: Humanoid? = nil
+local cageFolder: Folder? = nil
+local moveConnection: RBXScriptConnection? = nil
+
+-- إنشاء واجهة قابلة للسحب على شاشة الهاتف
+local function createUI()
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "GhostToggleGui"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = player:WaitForChild("PlayerGui")
+
+	local frame = Instance.new("Frame")
+	frame.Name = "DraggableContainer"
+	frame.Size = UDim2.new(0, 150, 0, 56)
+	frame.Position = UDim2.new(0.05, 0, 0.25, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Parent = screenGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = frame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(90, 140, 255)
+	stroke.Thickness = 1.5
+	stroke.Parent = frame
+
+	-- شريط سحب علوي لتسهيل تحريك النافذة على الهاتف دون تفعيل الزر بالخطأ
+	local dragBar = Instance.new("TextLabel")
+	dragBar.Name = "DragHandle"
+	dragBar.Size = UDim2.new(1, 0, 0, 18)
+	dragBar.Position = UDim2.new(0, 0, 0, 0)
+	dragBar.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	dragBar.Text = "⋮⋮ اسحب لتحريك الواجهة"
+	dragBar.TextColor3 = Color3.fromRGB(190, 190, 205)
+	dragBar.TextSize = 10
+	dragBar.Font = Enum.Font.GothamBold
+	dragBar.Parent = frame
+
+	local dragCorner = Instance.new("UICorner")
+	dragCorner.CornerRadius = UDim.new(0, 12)
+	dragCorner.Parent = dragBar
+
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Name = "InvisibleBtn"
+	toggleBtn.Size = UDim2.new(1, -10, 0, 32)
+	toggleBtn.Position = UDim2.new(0, 5, 0, 20)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(45, 110, 230)
+	toggleBtn.Text = "Invisible: OFF"
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleBtn.TextSize = 13
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.Parent = frame
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 8)
+	btnCorner.Parent = toggleBtn
+
+	-- منطق السحب باللمس والماوس
+	local dragging = false
+	local dragStart: Vector3? = nil
+	local startPos: UDim2? = nil
+
+	dragBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input: InputObject)
+		if dragging and dragStart and startPos then
+			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+				local delta = input.Position - dragStart
+				frame.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+
+	return toggleBtn
+end
+
+-- بناء غرفة مغلقة ذات اصطدام حول الجسد الحقيقي
+local function createClosedRoom(centerPos: Vector3): Folder
+	if cageFolder then
+		cageFolder:Destroy()
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "RealBodyCage"
+	folder.Parent = workspace
+
+	local size = 12
+	local thickness = 2
+	local half = size / 2
+
+	local walls = {
+		{ Vector3.new(size, thickness, size), centerPos + Vector3.new(0, -half, 0) }, -- أرضية
+		{ Vector3.new(size, thickness, size), centerPos + Vector3.new(0, half, 0) },  -- سقف
+		{ Vector3.new(thickness, size, size), centerPos + Vector3.new(-half, 0, 0) }, -- يسار
+		{ Vector3.new(thickness, size, size), centerPos + Vector3.new(half, 0, 0) },  -- يمين
+		{ Vector3.new(size, size, thickness), centerPos + Vector3.new(0, 0, -half) }, -- أمام
+		{ Vector3.new(size, size, thickness), centerPos + Vector3.new(0, 0, half) },  -- خلف
+	}
+
+	for i, spec in ipairs(walls) do
+		local part = Instance.new("Part")
+		part.Name = "Wall_" .. i
+		part.Size = spec[1]
+		part.Position = spec[2]
+		part.Anchored = true
+		part.CanCollide = true
+		part.Transparency = 0.85
+		part.Material = Enum.Material.SmoothPlastic
+		part.Parent = folder
+	end
+
+	return folder
+end
+
+-- إنشاء نسخة شبه مخفية تتبع الجويستيك والكاميرا
+local function createGhostRig(sourceChar: Model, spawnPos: Vector3): Model
+	if ghostRig then
+		ghostRig:Destroy()
+	end
+
+	sourceChar.Archivable = true
+	local clone = sourceChar:Clone()
+	clone.Name = "SemiInvisible_Ghost"
+
+	for _, desc in ipairs(clone:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.CanCollide = desc.Name == "HumanoidRootPart" and false or true
+			desc.Massless = false
+			if desc.Name ~= "HumanoidRootPart" then
+				desc.Transparency = math.max(desc.Transparency, 0.65) -- شبه مخفي وليس مخفياً كلياً
+			else
+				desc.Transparency = 1
+			end
+		elseif desc:IsA("Decal") or desc:IsA("Texture") then
+			desc.Transparency = 0.65
+		elseif desc:IsA("Script") or desc:IsA("LocalScript") then
+			desc:Destroy()
+		end
+	end
+
+	local hum = clone:FindFirstChildOfClass("Humanoid")
+	local root = clone:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if hum then
+		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	end
+
+	clone.Parent = workspace
+	if root then
+		root.CFrame = CFrame.new(spawnPos + Vector3.new(0, 3, 0))
+	end
+
+	ghostRig = clone
+	ghostRoot = root
+	ghostHumanoid = hum
+	return clone
+end
+
+local function enableGhostMode()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not char or not hum or not root then return end
+
+	local originPos = root.Position
+	-- إزاحة اللاعب بمقدار -999 على Y و Z داخل غرفة مغلقة
+	local hiddenPos = Vector3.new(originPos.X, originPos.Y - 999, originPos.Z - 999)
+
+	createClosedRoom(hiddenPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = CFrame.new(hiddenPos)
+
+	createGhostRig(char, originPos)
+
+	if ghostHumanoid then
+		camera.CameraType = Enum.CameraType.Custom
+		camera.CameraSubject = ghostHumanoid
+	end
+
+	-- توجيه حركة الجويستيك إلى الهيكل الشبه مخفي بدلاً من الجسد الحقيقي
+	moveConnection = RunService.RenderStepped:Connect(function()
+		if ghostHumanoid and ghostRoot and hum then
+			local dir = hum.MoveDirection
+			ghostHumanoid:Move(dir, false)
+		end
+	end)
+end
+
+local function disableGhostMode()
+	if moveConnection then
+		moveConnection:Disconnect()
+		moveConnection = nil
+	end
+
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+	if root and ghostRoot then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(ghostRoot.Position + Vector3.new(0, 2, 0))
+	end
+
+	if ghostRig then
+		ghostRig:Destroy()
+		ghostRig = nil
+		ghostRoot = nil
+		ghostHumanoid = nil
+	end
+
+	if cageFolder then
+		cageFolder:Destroy()
+		cageFolder = nil
+	end
+
+	if hum then
+		camera.CameraType = Enum.CameraType.Custom
+		camera.CameraSubject = hum
+	end
+end
+
+local toggleButton = createUI()
+toggleButton.MouseButton1Click:Connect(function()
+	isInvisible = not isInvisible
+	if isInvisible then
+		toggleButton.Text = "Invisible: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(40, 175, 95)
+		enableGhostMode()
+	else
+		toggleButton.Text = "Invisible: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(45, 110, 230)
+		disableGhostMode()
+	end
+end)
