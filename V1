@@ -1,0 +1,432 @@
+-- LocalScript: Fixed Ghost Rig & Locked Real Body for Mobile
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- إعدادات الإزاحة (عدّلها كما تشاء: هنا إزاحة سالبة قوية على Y و Z)
+local OFFSET_Y = -2500
+local OFFSET_Z = -2500
+local GHOST_TRANSPARENCY = 0.65
+
+local isInvisible = false
+local ghostRig: Model? = nil
+local ghostRoot: BasePart? = nil
+local ghostHumanoid: Humanoid? = nil
+local cageFolder: Folder? = nil
+local renderConn: RBXScriptConnection? = nil
+local jumpConn: RBXScriptConnection? = nil
+local equippedConn: RBXScriptConnection? = nil
+local unequippedConn: RBXScriptConnection? = nil
+local equippedVisualTool: Instance? = nil
+
+-- قفل الجسد الحقيقي ومنعه من الحركة نهائياً أثناء الاختفاء
+local function lockRealCharacter(char: Model, locked: boolean)
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+	if hum then
+		hum.PlatformStand = locked
+		if locked then
+			hum:SetAttribute("OrigWalkSpeed", hum.WalkSpeed)
+			hum:SetAttribute("OrigJumpPower", hum.JumpPower)
+			hum.WalkSpeed = 0
+			hum.JumpPower = 0
+			hum.JumpHeight = 0
+		else
+			local ws = hum:GetAttribute("OrigWalkSpeed")
+			local jp = hum:GetAttribute("OrigJumpPower")
+			if typeof(ws) == "number" then hum.WalkSpeed = ws end
+			if typeof(jp) == "number" then hum.JumpPower = jp end
+		end
+	end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = locked
+			if locked then
+				desc.AssemblyLinearVelocity = Vector3.zero
+				desc.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+	end
+
+	if root and locked then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+-- بناء غرفة مغلقة ذات اصطدام حول الجسد الحقيقي
+local function createClosedRoom(centerPos: Vector3): Folder
+	if cageFolder then
+		cageFolder:Destroy()
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "RealBodyCage"
+	folder.Parent = workspace
+
+	local size = 14
+	local thickness = 2
+	local half = size / 2
+
+	local walls = {
+		{ Vector3.new(size, thickness, size), centerPos + Vector3.new(0, -half, 0) },
+		{ Vector3.new(size, thickness, size), centerPos + Vector3.new(0, half, 0) },
+		{ Vector3.new(thickness, size, size), centerPos + Vector3.new(-half, 0, 0) },
+		{ Vector3.new(thickness, size, size), centerPos + Vector3.new(half, 0, 0) },
+		{ Vector3.new(size, size, thickness), centerPos + Vector3.new(0, 0, -half) },
+		{ Vector3.new(size, size, thickness), centerPos + Vector3.new(0, 0, half) },
+	}
+
+	for i, spec in ipairs(walls) do
+		local part = Instance.new("Part")
+		part.Name = "CageWall_" .. i
+		part.Size = spec[1]
+		part.Position = spec[2]
+		part.Anchored = true
+		part.CanCollide = true
+		part.Transparency = 0.85
+		part.Material = Enum.Material.SmoothPlastic
+		part.Parent = folder
+	end
+
+	return folder
+end
+
+-- إظهار الأداة المجهزة من الإنفنتوري على يد الجسد الشبه مخفي
+local function attachToolToGhost(tool: Tool)
+	if equippedVisualTool then
+		equippedVisualTool:Destroy()
+		equippedVisualTool = nil
+	end
+	if not ghostRig then return end
+
+	local handle = tool:FindFirstChild("Handle") :: BasePart?
+	local rightArm = (ghostRig:FindFirstChild("RightHand") or ghostRig:FindFirstChild("Right Arm")) :: BasePart?
+	if not handle or not rightArm then return end
+
+	local visualHandle = handle:Clone()
+	visualHandle.Name = "GhostEquippedHandle"
+	visualHandle.Anchored = false
+	visualHandle.CanCollide = false
+	visualHandle.Massless = true
+	for _, p in ipairs(visualHandle:GetDescendants()) do
+		if p:IsA("BasePart") then
+			p.Transparency = math.max(p.Transparency, GHOST_TRANSPARENCY)
+			p.CanCollide = false
+			p.Anchored = false
+		elseif p:IsA("Script") or p:IsA("LocalScript") then
+			p:Destroy()
+		end
+	end
+	if visualHandle:IsA("BasePart") then
+		visualHandle.Transparency = math.max(visualHandle.Transparency, GHOST_TRANSPARENCY)
+	end
+
+	local gripOffset = tool:FindFirstChild("RightGrip")
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = rightArm
+	weld.Part1 = visualHandle
+
+	if gripOffset and gripOffset:IsA("Weld") then
+		visualHandle.CFrame = rightArm.CFrame * CFrame.new(0, -rightArm.Size.Y * 0.45, -0.35)
+	else
+		visualHandle.CFrame = rightArm.CFrame * CFrame.new(0, -rightArm.Size.Y * 0.45, -0.35)
+	end
+
+	visualHandle.Parent = ghostRig
+	weld.Parent = visualHandle
+	equippedVisualTool = visualHandle
+end
+
+-- إنشاء الجسد الشبه مخفي بخصائص قريبة من الجسد العادي
+local function createGhostRig(sourceChar: Model, spawnPos: Vector3): Model
+	if ghostRig then
+		ghostRig:Destroy()
+	end
+
+	sourceChar.Archivable = true
+	local clone = sourceChar:Clone()
+	clone.Name = player.Name .. "_Ghost"
+
+	for _, desc in ipairs(clone:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.Massless = false
+			if desc.Name == "HumanoidRootPart" then
+				desc.CanCollide = false
+				desc.Transparency = 1
+			else
+				desc.CanCollide = true
+				desc.Transparency = math.max(desc.Transparency, GHOST_TRANSPARENCY)
+			end
+		elseif desc:IsA("Decal") or desc:IsA("Texture") then
+			desc.Transparency = math.max(desc.Transparency, GHOST_TRANSPARENCY)
+		elseif desc:IsA("Script") or desc:IsA("LocalScript") then
+			-- إزالة السكربتات القديمة حتى لا تتعارض مع التحكم المحلي بالجسد الوهمي
+			desc:Destroy()
+		end
+	end
+
+	local hum = clone:FindFirstChildOfClass("Humanoid")
+	local root = clone:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local sourceHum = sourceChar:FindFirstChildOfClass("Humanoid")
+
+	if hum then
+		hum.DisplayName = player.DisplayName
+		hum.NameDisplayDistance = Enum.HumanoidDisplayDistanceType.Viewer
+		hum.HealthDisplayDistance = Enum.HumanoidDisplayDistanceType.None
+		if sourceHum then
+			hum.WalkSpeed = sourceHum.WalkSpeed > 0 and sourceHum.WalkSpeed or 16
+			hum.JumpPower = sourceHum.JumpPower > 0 and sourceHum.JumpPower or 50
+			hum.UseJumpPower = sourceHum.UseJumpPower
+			hum.JumpHeight = sourceHum.JumpHeight
+		end
+	end
+
+	clone.Parent = workspace
+	if root then
+		root.CFrame = CFrame.new(spawnPos + Vector3.new(0, 3, 0))
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	-- ربط أدوات الإنفنتوري المجهزة تلقائياً بالجسد الشبه مخفي
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack then
+		equippedConn = backpack.ChildAdded:Connect(function(child)
+			if child:IsA("Tool") then
+				attachToolToGhost(child)
+			end
+		end)
+	end
+
+	local currentTool = sourceChar:FindFirstChildOfClass("Tool")
+	if currentTool then
+		attachToolToGhost(currentTool)
+	end
+
+	-- دعم القفز مع الجويستيك / زر القفز
+	if sourceHum and hum then
+		jumpConn = sourceHum.Jumping:Connect(function(active)
+			if active and hum then
+				hum.Jump = true
+			end
+		end)
+	end
+
+	ghostRig = clone
+	ghostRoot = root
+	ghostHumanoid = hum
+	return clone
+end
+
+local function enableGhostMode()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not char or not hum or not root then return end
+
+	local originPos = root.Position
+	-- الانتقال بقوة نحو -Y و -Z داخل غرفة مغلقة
+	local targetY = originPos.Y < 0 and (originPos.Y + OFFSET_Y) or OFFSET_Y
+	local targetZ = originPos.Z < 0 and (originPos.Z + OFFSET_Z) or OFFSET_Z
+	local hiddenPos = Vector3.new(originPos.X, targetY, targetZ)
+
+	createClosedRoom(hiddenPos)
+	lockRealCharacter(char, true)
+	root.CFrame = CFrame.new(hiddenPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	createGhostRig(char, originPos)
+
+	if ghostHumanoid then
+		camera.CameraType = Enum.CameraType.Custom
+		camera.CameraSubject = ghostHumanoid
+	end
+
+	-- توجيه حركة الجويستيك للجسد الشبه مخفي فقط، مع إبقاء الجسد الحقيقي ثابتاً
+	renderConn = RunService.RenderStepped:Connect(function()
+		if char then
+			lockRealCharacter(char, true)
+		end
+
+		if ghostHumanoid and ghostRoot and hum then
+			local moveVec = hum.MoveDirection
+			if moveVec.Magnitude > 0.01 then
+				ghostHumanoid:Move(moveVec, false)
+				-- تدوير الشخصية بلطف نحو اتجاه الحركة
+				local flatDir = Vector3.new(moveVec.X, 0, moveVec.Z)
+				if flatDir.Magnitude > 0.01 then
+					local lookCF = CFrame.lookAt(ghostRoot.Position, ghostRoot.Position + flatDir)
+					ghostRoot.CFrame = ghostRoot.CFrame:Lerp(lookCF, 0.25)
+				end
+			else
+				ghostHumanoid:Move(Vector3.zero, false)
+			end
+		end
+	end)
+end
+
+local function disableGhostMode()
+	if renderConn then
+		renderConn:Disconnect()
+		renderConn = nil
+	end
+	if jumpConn then
+		jumpConn:Disconnect()
+		jumpConn = nil
+	end
+	if equippedConn then
+		equippedConn:Disconnect()
+		equippedConn = nil
+	end
+	if unequippedConn then
+		unequippedConn:Disconnect()
+		unequippedConn = nil
+	end
+	if equippedVisualTool then
+		equippedVisualTool:Destroy()
+		equippedVisualTool = nil
+	end
+
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+	local returnPos = ghostRoot and (ghostRoot.Position + Vector3.new(0, 2.5, 0)) or (root and root.Position)
+
+	if ghostRig then
+		ghostRig:Destroy()
+		ghostRig = nil
+		ghostRoot = nil
+		ghostHumanoid = nil
+	end
+
+	if cageFolder then
+		cageFolder:Destroy()
+		cageFolder = nil
+	end
+
+	if char and root and returnPos then
+		lockRealCharacter(char, false)
+		root.CFrame = CFrame.new(returnPos)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	if hum then
+		camera.CameraType = Enum.CameraType.Custom
+		camera.CameraSubject = hum
+	end
+end
+
+-- واجهة قابلة للسحب على الهاتف
+local function createUI()
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "GhostToggleGui"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = player:WaitForChild("PlayerGui")
+
+	local frame = Instance.new("Frame")
+	frame.Name = "DraggableContainer"
+	frame.Size = UDim2.new(0, 155, 0, 58)
+	frame.Position = UDim2.new(0.05, 0, 0.25, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Parent = screenGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = frame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(90, 140, 255)
+	stroke.Thickness = 1.5
+	stroke.Parent = frame
+
+	local dragBar = Instance.new("TextLabel")
+	dragBar.Name = "DragHandle"
+	dragBar.Size = UDim2.new(1, 0, 0, 18)
+	dragBar.Position = UDim2.new(0, 0, 0, 0)
+	dragBar.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	dragBar.Text = "⋮⋮ اسحب لتحريك الواجهة"
+	dragBar.TextColor3 = Color3.fromRGB(190, 190, 205)
+	dragBar.TextSize = 10
+	dragBar.Font = Enum.Font.GothamBold
+	dragBar.Parent = frame
+
+	local dragCorner = Instance.new("UICorner")
+	dragCorner.CornerRadius = UDim.new(0, 12)
+	dragCorner.Parent = dragBar
+
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Name = "InvisibleBtn"
+	toggleBtn.Size = UDim2.new(1, -10, 0, 34)
+	toggleBtn.Position = UDim2.new(0, 5, 0, 20)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(45, 110, 230)
+	toggleBtn.Text = "Invisible: OFF"
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleBtn.TextSize = 13
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.Parent = frame
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 8)
+	btnCorner.Parent = toggleBtn
+
+	local dragging = false
+	local dragStart: Vector3? = nil
+	local startPos: UDim2? = nil
+
+	dragBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input: InputObject)
+		if dragging and dragStart and startPos then
+			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+				local delta = input.Position - dragStart
+				frame.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+
+	return toggleBtn
+end
+
+local toggleButton = createUI()
+toggleButton.MouseButton1Click:Connect(function()
+	isInvisible = not isInvisible
+	if isInvisible then
+		toggleButton.Text = "Invisible: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(40, 175, 95)
+		enableGhostMode()
+	else
+		toggleButton.Text = "Invisible: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(45, 110, 230)
+		disableGhostMode()
+	end
+end)
